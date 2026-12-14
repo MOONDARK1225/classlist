@@ -9,6 +9,7 @@ const CACHE_MAX = 6 * 1048576;
 const WHOLE_MAX = 64 * 1048576;
 const REWRITE_MAX = 8 * 1048576;
 const TEXT = /\.(html?|js|mjs|css|json|webmanifest)$/i;
+const GZ = (CFG.gz || []).map((pattern) => new RegExp(pattern));
 const TYPES = {
   html: 'text/html; charset=utf-8', htm: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript',
   css: 'text/css', json: 'application/json', wasm: 'application/wasm', png: 'image/png', jpg: 'image/jpeg',
@@ -286,6 +287,27 @@ function assetStream(name, asset) {
   return new Response(body, { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(asset.size) } });
 }
 
+async function gunzipped(url, rel, cache) {
+  let packed;
+  try {
+    packed = countGameResponse(GAME_ID, await upstream(url + '.gz', 'GET', null));
+  } catch {
+    return null;
+  }
+  if (packed.status !== 200 || !packed.body) return null;
+  const body = packed.body.pipeThrough(new DecompressionStream('gzip'));
+  const length = Number(packed.headers.get('Content-Length')) || 0;
+  if (!cache || !length || length >= CACHE_MAX) return finish(new Response(body), rel);
+  const bytes = await new Response(body).arrayBuffer();
+  const whole = new Response(bytes, { headers: { 'Content-Length': String(bytes.byteLength) } });
+  if (bytes.byteLength < WHOLE_MAX) {
+    try {
+      await cache.put(url, whole.clone());
+    } catch {}
+  }
+  return finish(whole, rel);
+}
+
 async function gzpatched(rel, url) {
   const response = await upstream(url, 'GET', null);
   if (!response.ok || !response.body) return new Response('Could not load ' + rel, { status: 502 });
@@ -349,6 +371,10 @@ async function serve(request, rel) {
   if (cache && cacheable) {
     const hit = await cache.match(url);
     if (hit) return wants(request, rel, hit) ? rewritten(hit, rel, request) : finish(hit, rel);
+  }
+  if (cacheable && GZ.some((pattern) => pattern.test(rel))) {
+    const unpacked = await gunzipped(url, rel, cache);
+    if (unpacked) return unpacked;
   }
   let response = null;
   let length = 0;
